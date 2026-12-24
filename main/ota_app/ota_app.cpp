@@ -32,7 +32,7 @@ using namespace esphome;
 static const char *const TAG = "ota_app";
 
 static const char *DEFAULT_MANIFEST_URL =
-    "https://raw.githubusercontent.com/linknlinkiot/emotion-ultra-esphome/main/firmware/manifest.json";
+    "https://raw.githubusercontent.com/BigAndyChian/emotion-ultra-esphome/main/firmware/manifest.json";
 
 #define OTA_KV_NAMESPACE "dev_sys"
 #define OTA_KV_KEY_URL   "ota_url"

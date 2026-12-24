@@ -1,4 +1,4 @@
 [submodule "linknlink-dev-components"]
 	path = linknlink-dev-components
-	url = https://github.com/linknlinkiot/linknlink-dev-components.git
+	url = https://github.com/BigAndyChian/linknlink-dev-components.git
 	branch = main

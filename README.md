@@ -27,7 +27,7 @@ Self-contained open-source firmware for **eMotion Ultra** (**ESP32-S3 / 16 MB QI
 
 ## 2. Repository Layout & Subsystems
 
-The board-specific hardware/entity layer stays in `components/`, while reusable drivers, protocols, and bridges are maintained in the separate [linknlink-dev-components](https://github.com/linknlinkiot/linknlink-dev-components) repository mounted as a Git Submodule at `linknlink-dev-components/`:
+The board-specific hardware/entity layer stays in `components/`, while reusable drivers, protocols, and bridges are maintained in the separate [linknlink-dev-components](https://github.com/BigAndyChian/linknlink-dev-components) repository mounted as a Git Submodule at `linknlink-dev-components/`:
 
 ```text
 emotion_ultra_esphome/
@@ -40,7 +40,7 @@ emotion_ultra_esphome/
 ├── components/                     # Board-specific components (eMotion Ultra)
 │   ├── board_pins/                 # Hardware GPIO definitions
 │   └── emotion_sensors/            # ESPHome sensor/config entity registration & /radar web UI
-└── linknlink-dev-components/       # Git submodule -> linknlinkiot/linknlink-dev-components
+└── linknlink-dev-components/       # Git submodule -> BigAndyChian/linknlink-dev-components
     ├── board_input/                # User/reset button driver (GPIO18, active HIGH)
     ├── board_ir/                   # Low-level IR LEDC/RMT & GPIO ISR driver
     ├── board_kv/                   # NVS KV storage wrapper
@@ -102,7 +102,7 @@ emotion_ultra_esphome/
    git config --global core.longpaths true
    mkdir C:\src
    cd C:\src
-   git clone --recurse-submodules https://github.com/linknlinkiot/emotion-ultra-esphome.git
+   git clone --recurse-submodules https://github.com/BigAndyChian/emotion-ultra-esphome.git
    ```
 3. Open **ESP-IDF PowerShell / CMD**, set target, and build:
    ```powershell
@@ -124,7 +124,7 @@ git clone -b v6.0.2 --recursive https://github.com/espressif/esp-idf.git
 cd ~/esp/esp-idf && ./install.sh esp32s3
 
 # 2. Clone (with submodule) & build
-git clone --recurse-submodules https://github.com/linknlinkiot/emotion-ultra-esphome.git
+git clone --recurse-submodules https://github.com/BigAndyChian/emotion-ultra-esphome.git
 cd emotion-ultra-esphome
 source ~/esp/esp-idf/export.sh
 idf.py set-target esp32s3
@@ -144,7 +144,7 @@ git clone -b v6.0.2 --recursive https://github.com/espressif/esp-idf.git
 cd ~/esp/esp-idf && ./install.sh esp32s3
 
 # 2. Clone (with submodule) & build
-git clone --recurse-submodules https://github.com/linknlinkiot/emotion-ultra-esphome.git
+git clone --recurse-submodules https://github.com/BigAndyChian/emotion-ultra-esphome.git
 cd emotion-ultra-esphome
 source ~/esp/esp-idf/export.sh
 idf.py set-target esp32s3

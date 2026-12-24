@@ -14,7 +14,7 @@ import sys
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_BUILD_DIR = os.path.join(ROOT_DIR, "build")
 DEFAULT_OUTPUT_DIR = os.path.join(ROOT_DIR, "firmware")
-DEFAULT_RELEASE_URL = "https://github.com/linknlinkiot/emotion-ultra-esphome/releases"
+DEFAULT_RELEASE_URL = "https://github.com/BigAndyChian/emotion-ultra-esphome/releases"
 BIN_FILENAME = "emotion_ultra_esphome.bin"
 
 
