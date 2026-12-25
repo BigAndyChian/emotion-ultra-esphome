@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include <esp_err.h>
@@ -31,6 +32,48 @@ typedef struct {
 
 typedef void (*emotion_fall_notify_cb_t)(const emotion_fall_status_t *status, void *user_ctx);
 
+/** Maximum points stored per point-cloud frame snapshot. */
+#define EMOTION_FALL_MAX_FRAME_POINTS 128
+
+/** One 0x0A08 point (same 20-byte layout as the radar wire point). */
+typedef struct {
+    float x;
+    float y;
+    float z;
+    int32_t dop_idx;
+    int32_t cluster_id;
+} emotion_fall_point_t;
+
+/** Metadata for the latest processed point-cloud frame. */
+typedef struct {
+    uint32_t seq;            /* incremented for every processed frame (0 = none yet) */
+    uint64_t timestamp_ms;   /* detector clock (esp_timer ms) of the frame */
+    uint32_t point_count;    /* points in that frame */
+    uint8_t active_tracks;   /* active tracks in that frame */
+    bool alarm;              /* current latched alarm */
+    emotion_fall_state_t state; /* current composite state */
+} emotion_fall_frame_info_t;
+
+/** Runtime-tunable detector thresholds (mirrors emotion_fall::Config). */
+typedef struct {
+    uint32_t drop_window_ms;
+    uint32_t confirm_hold_ms;
+    uint32_t settle_window_ms;
+    uint32_t recover_hold_ms;
+    uint32_t track_timeout_ms;
+    uint32_t candidate_gap_ms;
+    uint32_t track_reset_gap_ms;
+    uint32_t history_interval_ms;
+    float min_upright_span_m;
+    float max_lying_span_m;
+    float max_span_ratio;
+    float min_drop_m;
+    float settle_disp_m;
+    float recover_rise_m;
+    float assoc_gate_m;
+    uint32_t min_points;
+} emotion_fall_config_t;
+
 /** True when the build enables the SPI point-cloud receiver and the detector. */
 bool emotion_fall_detect_is_supported(void);
 
@@ -50,6 +93,30 @@ void emotion_fall_detect_clear_alarm(void);
 
 /** Copy the latest published status; returns false before the detector is started. */
 bool emotion_fall_detect_get_status(emotion_fall_status_t *status);
+
+/**
+ * Copy the latest processed point-cloud frame.
+ *
+ * Copies up to max_points points into `points`; info->point_count reports the
+ * full point count of the stored frame.  Returns false when no frame has been
+ * processed yet (or the detector is not running).
+ */
+bool emotion_fall_detect_get_frame(emotion_fall_point_t *points, size_t max_points,
+                                   emotion_fall_frame_info_t *info);
+
+/** Read the active detector thresholds; returns false before the detector starts. */
+bool emotion_fall_detect_get_config(emotion_fall_config_t *config);
+
+/**
+ * Queue new detector thresholds.  The detector task applies them before
+ * processing the next frame; existing tracks/alarm are kept.  Returns
+ * ESP_ERR_INVALID_ARG for out-of-range values and ESP_ERR_INVALID_STATE when
+ * the detector is not running.
+ */
+esp_err_t emotion_fall_detect_set_config(const emotion_fall_config_t *config);
+
+/** Queue restoring the compiled-in default thresholds. */
+void emotion_fall_detect_reset_config(void);
 
 #ifdef __cplusplus
 }

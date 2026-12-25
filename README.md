@@ -188,6 +188,14 @@ Fall-detection entities (all prefixed `radar_`, registered only when `CONFIG_EMO
 | Radar Point Count | `sensor` (diagnostic) | `radar_point_count` | Points in the latest `0x0A08` frame |
 | Radar Point Cloud FPS | `sensor` (diagnostic) | `radar_point_cloud_fps` | Measured point-cloud frame rate (0 when no frames for >2 s) |
 
+**Fall-debug web endpoints** (registered on the active web server by [emotion_fall_web.cpp](./components/emotion_sensors/emotion_fall_web.cpp), point-cloud build only):
+
+| Endpoint | Method | Purpose |
+| --- | --- | --- |
+| `/pointcloud` | `GET` | Latest raw `0x0A08` frame as JSON: `seq`, `ts_ms`, `count`, `tracks`, `state`, `alarm`, `fps`, and `points` as `[x,y,z,dop_idx,cluster_id]` up to 128 points |
+| `/fall/config` | `GET` / `POST` | Read runtime thresholds (`emotion_fall::Config` fields); `POST` accepts form-urlencoded fields, `reset=1` restores defaults. The detector task applies new values before the next frame without a reboot |
+| `/fall/clear` | `POST` | Clears a latched fall alarm (same action as the `Radar Clear Fall Alarm` button) |
+
 ### Host Tests
 
 The portable fall-detector core has no ESP dependencies and can be tested on a host (no ESP-IDF required). GitHub Actions runs the same checks in [.github/workflows/host-tests.yml](./.github/workflows/host-tests.yml) on every push/PR to `main`:

@@ -31,6 +31,8 @@ constexpr uint64_t kFrameStaleMs = 2000;
 
 static_assert(emotion_fall::kMaxFramePoints >= 128,
               "fall detector frame slots must hold the 0x0A08 payload maximum");
+static_assert(emotion_fall::kMaxFramePoints == EMOTION_FALL_MAX_FRAME_POINTS,
+              "snapshot buffer must match the core frame capacity");
 
 struct FrameSlot {
   emotion_fall::Point points[emotion_fall::kMaxFramePoints];
@@ -59,6 +61,18 @@ emotion_fall_status_t s_status = {};
 portMUX_TYPE s_flag_lock = portMUX_INITIALIZER_UNLOCKED;
 bool s_clear_requested = false;
 uint32_t s_frames_dropped = 0;
+
+// Latest processed point-cloud frame snapshot for the /pointcloud endpoint.
+portMUX_TYPE s_frame_lock = portMUX_INITIALIZER_UNLOCKED;
+emotion_fall_point_t *s_latest_points = nullptr;
+emotion_fall_frame_info_t s_latest_info = {};
+
+// Runtime-tunable detector thresholds.  The web task only touches the
+// pending slot; the detector task applies it before the next frame.
+portMUX_TYPE s_config_lock = portMUX_INITIALIZER_UNLOCKED;
+emotion_fall::Config s_active_config;
+emotion_fall::Config s_pending_config;
+bool s_has_pending_config = false;
 
 void note_frame_dropped()
 {
@@ -145,6 +159,114 @@ void release_slot(int index)
     s_free_slots[s_free_count++] = static_cast<uint8_t>(index);
   }
   portEXIT_CRITICAL(&s_mailbox_lock);
+}
+
+void to_c_config(const emotion_fall::Config &src, emotion_fall_config_t *dst)
+{
+  dst->drop_window_ms = src.drop_window_ms;
+  dst->confirm_hold_ms = src.confirm_hold_ms;
+  dst->settle_window_ms = src.settle_window_ms;
+  dst->recover_hold_ms = src.recover_hold_ms;
+  dst->track_timeout_ms = src.track_timeout_ms;
+  dst->candidate_gap_ms = src.candidate_gap_ms;
+  dst->track_reset_gap_ms = src.track_reset_gap_ms;
+  dst->history_interval_ms = src.history_interval_ms;
+  dst->min_upright_span_m = src.min_upright_span_m;
+  dst->max_lying_span_m = src.max_lying_span_m;
+  dst->max_span_ratio = src.max_span_ratio;
+  dst->min_drop_m = src.min_drop_m;
+  dst->settle_disp_m = src.settle_disp_m;
+  dst->recover_rise_m = src.recover_rise_m;
+  dst->assoc_gate_m = src.assoc_gate_m;
+  dst->min_points = src.min_points;
+}
+
+void from_c_config(const emotion_fall_config_t &src, emotion_fall::Config *dst)
+{
+  dst->drop_window_ms = src.drop_window_ms;
+  dst->confirm_hold_ms = src.confirm_hold_ms;
+  dst->settle_window_ms = src.settle_window_ms;
+  dst->recover_hold_ms = src.recover_hold_ms;
+  dst->track_timeout_ms = src.track_timeout_ms;
+  dst->candidate_gap_ms = src.candidate_gap_ms;
+  dst->track_reset_gap_ms = src.track_reset_gap_ms;
+  dst->history_interval_ms = src.history_interval_ms;
+  dst->min_upright_span_m = src.min_upright_span_m;
+  dst->max_lying_span_m = src.max_lying_span_m;
+  dst->max_span_ratio = src.max_span_ratio;
+  dst->min_drop_m = src.min_drop_m;
+  dst->settle_disp_m = src.settle_disp_m;
+  dst->recover_rise_m = src.recover_rise_m;
+  dst->assoc_gate_m = src.assoc_gate_m;
+  dst->min_points = src.min_points;
+}
+
+bool valid_config(const emotion_fall_config_t &c)
+{
+  const auto u_range = [](uint32_t v, uint32_t lo, uint32_t hi) {
+    return v >= lo && v <= hi;
+  };
+  const auto f_range = [](float v, float lo, float hi) {
+    return std::isfinite(v) && v >= lo && v <= hi;
+  };
+  return u_range(c.drop_window_ms, 200, 10000) &&
+         u_range(c.confirm_hold_ms, 100, 10000) &&
+         u_range(c.settle_window_ms, 100, 5000) &&
+         u_range(c.recover_hold_ms, 200, 20000) &&
+         u_range(c.track_timeout_ms, 500, 20000) &&
+         u_range(c.candidate_gap_ms, 100, 10000) &&
+         u_range(c.track_reset_gap_ms, 100, 10000) &&
+         u_range(c.history_interval_ms, 20, 500) &&
+         f_range(c.min_upright_span_m, 0.20F, 2.00F) &&
+         f_range(c.max_lying_span_m, 0.10F, 1.50F) &&
+         f_range(c.max_span_ratio, 0.20F, 1.00F) &&
+         f_range(c.min_drop_m, 0.10F, 2.00F) &&
+         f_range(c.settle_disp_m, 0.02F, 2.00F) &&
+         f_range(c.recover_rise_m, 0.05F, 2.00F) &&
+         f_range(c.assoc_gate_m, 0.20F, 3.00F) &&
+         u_range(c.min_points, 1, 32);
+}
+
+void store_latest_frame(const emotion_fall::Point *points, size_t count, uint64_t timestamp_ms,
+                        const emotion_fall::Result &result)
+{
+  if (s_latest_points == nullptr) {
+    return;
+  }
+  const size_t copy_count = count < emotion_fall::kMaxFramePoints ? count
+                                                                  : emotion_fall::kMaxFramePoints;
+  portENTER_CRITICAL(&s_frame_lock);
+  for (size_t i = 0; i < copy_count; ++i) {
+    s_latest_points[i].x = points[i].x;
+    s_latest_points[i].y = points[i].y;
+    s_latest_points[i].z = points[i].z;
+    s_latest_points[i].dop_idx = points[i].dop_idx;
+    s_latest_points[i].cluster_id = points[i].cluster_id;
+  }
+  s_latest_info.seq++;
+  s_latest_info.timestamp_ms = timestamp_ms;
+  s_latest_info.point_count = static_cast<uint32_t>(copy_count);
+  s_latest_info.active_tracks = result.active_tracks;
+  s_latest_info.state = to_public_state(result.state);
+  s_latest_info.alarm = result.alarm;
+  portEXIT_CRITICAL(&s_frame_lock);
+}
+
+void apply_pending_config()
+{
+  emotion_fall::Config next;
+  bool apply = false;
+  portENTER_CRITICAL(&s_config_lock);
+  if (s_has_pending_config) {
+    next = s_pending_config;
+    s_active_config = next;
+    s_has_pending_config = false;
+    apply = true;
+  }
+  portEXIT_CRITICAL(&s_config_lock);
+  if (apply && s_detector != nullptr) {
+    s_detector->cfg = next;
+  }
 }
 
 void point_cloud_callback(const emotion_radar_point_t *points, size_t point_count,
@@ -293,6 +415,7 @@ void fall_detect_task(void *)
   int index = 0;
   while (true) {
     (void) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(kIdleTickMs));
+    apply_pending_config();
     const uint64_t now = now_ms();
 
     bool processed = false;
@@ -302,6 +425,7 @@ void fall_detect_task(void *)
           *s_detector, slot.points, slot.count, slot.timestamp_ms);
       const uint32_t points = static_cast<uint32_t>(slot.count);
       const uint64_t frame_time = slot.timestamp_ms;
+      store_latest_frame(slot.points, slot.count, slot.timestamp_ms, result);
       release_slot(index);
       processed = true;
       log_transition(result);
@@ -335,6 +459,10 @@ void cleanup_resources()
     heap_caps_free(s_detector);
     s_detector = nullptr;
   }
+  if (s_latest_points != nullptr) {
+    heap_caps_free(s_latest_points);
+    s_latest_points = nullptr;
+  }
   s_free_count = 0;
 }
 
@@ -358,13 +486,26 @@ esp_err_t emotion_fall_detect_start(emotion_fall_notify_cb_t notify, void *user_
   s_slots = static_cast<FrameSlot *>(alloc_prefer_psram(sizeof(FrameSlot) * kSlotCount));
   s_detector = static_cast<emotion_fall::Detector *>(
       alloc_prefer_psram(sizeof(emotion_fall::Detector)));
-  if (s_slots == nullptr || s_detector == nullptr) {
-    ESP_LOGE(kTag, "allocation failed (slots=%p detector=%p)", s_slots, s_detector);
+  s_latest_points = static_cast<emotion_fall_point_t *>(
+      alloc_prefer_psram(sizeof(emotion_fall_point_t) * emotion_fall::kMaxFramePoints));
+  if (s_slots == nullptr || s_detector == nullptr || s_latest_points == nullptr) {
+    ESP_LOGE(kTag, "allocation failed (slots=%p detector=%p frame=%p)", s_slots, s_detector,
+             s_latest_points);
     cleanup_resources();
     return ESP_ERR_NO_MEM;
   }
   std::memset(s_slots, 0, sizeof(FrameSlot) * kSlotCount);
   emotion_fall::init(*s_detector, nullptr);
+  portENTER_CRITICAL(&s_frame_lock);
+  s_latest_info = {};
+  s_latest_info.state = EMOTION_FALL_STATE_NO_PERSON;
+  portEXIT_CRITICAL(&s_frame_lock);
+  const emotion_fall::Config defaults = emotion_fall::default_config();
+  portENTER_CRITICAL(&s_config_lock);
+  s_active_config = defaults;
+  s_pending_config = defaults;
+  s_has_pending_config = false;
+  portEXIT_CRITICAL(&s_config_lock);
   portENTER_CRITICAL(&s_flag_lock);
   s_clear_requested = false;
   s_frames_dropped = 0;
@@ -433,6 +574,77 @@ bool emotion_fall_detect_get_status(emotion_fall_status_t *status)
   return true;
 }
 
+bool emotion_fall_detect_get_frame(emotion_fall_point_t *points, size_t max_points,
+                                   emotion_fall_frame_info_t *info)
+{
+  if (info == nullptr) {
+    return false;
+  }
+  if (s_task == nullptr || s_latest_points == nullptr) {
+    *info = {};
+    info->state = EMOTION_FALL_STATE_NO_PERSON;
+    return false;
+  }
+  portENTER_CRITICAL(&s_frame_lock);
+  *info = s_latest_info;
+  const size_t copy_count =
+      s_latest_info.point_count < max_points ? s_latest_info.point_count : max_points;
+  if (points != nullptr && copy_count > 0) {
+    std::memcpy(points, s_latest_points, copy_count * sizeof(emotion_fall_point_t));
+  }
+  portEXIT_CRITICAL(&s_frame_lock);
+  emotion_fall_status_t status = {};
+  if (emotion_fall_detect_get_status(&status)) {
+    info->state = status.state;
+    info->alarm = status.alarm;
+  }
+  return info->seq != 0;
+}
+
+bool emotion_fall_detect_get_config(emotion_fall_config_t *config)
+{
+  if (config == nullptr || s_task == nullptr) {
+    return false;
+  }
+  emotion_fall::Config current;
+  portENTER_CRITICAL(&s_config_lock);
+  current = s_active_config;
+  portEXIT_CRITICAL(&s_config_lock);
+  to_c_config(current, config);
+  return true;
+}
+
+esp_err_t emotion_fall_detect_set_config(const emotion_fall_config_t *config)
+{
+  if (config == nullptr || !valid_config(*config)) {
+    return ESP_ERR_INVALID_ARG;
+  }
+  if (s_task == nullptr) {
+    return ESP_ERR_INVALID_STATE;
+  }
+  emotion_fall::Config next;
+  from_c_config(*config, &next);
+  portENTER_CRITICAL(&s_config_lock);
+  s_pending_config = next;
+  s_has_pending_config = true;
+  portEXIT_CRITICAL(&s_config_lock);
+  xTaskNotifyGive(s_task);
+  return ESP_OK;
+}
+
+void emotion_fall_detect_reset_config(void)
+{
+  if (s_task == nullptr) {
+    return;
+  }
+  const emotion_fall::Config defaults = emotion_fall::default_config();
+  portENTER_CRITICAL(&s_config_lock);
+  s_pending_config = defaults;
+  s_has_pending_config = true;
+  portEXIT_CRITICAL(&s_config_lock);
+  xTaskNotifyGive(s_task);
+}
+
 }  // extern "C"
 
 #else  // !EMOTION_RADAR_ENABLE_SPI_POINT_CLOUD
@@ -460,6 +672,30 @@ bool emotion_fall_detect_get_status(emotion_fall_status_t *status)
     status->state = EMOTION_FALL_STATE_NO_PERSON;
   }
   return false;
+}
+
+bool emotion_fall_detect_get_frame(emotion_fall_point_t *, size_t,
+                                   emotion_fall_frame_info_t *info)
+{
+  if (info != nullptr) {
+    *info = {};
+    info->state = EMOTION_FALL_STATE_NO_PERSON;
+  }
+  return false;
+}
+
+bool emotion_fall_detect_get_config(emotion_fall_config_t *)
+{
+  return false;
+}
+
+esp_err_t emotion_fall_detect_set_config(const emotion_fall_config_t *)
+{
+  return ESP_ERR_NOT_SUPPORTED;
+}
+
+void emotion_fall_detect_reset_config(void)
+{
 }
 
 }  // extern "C"

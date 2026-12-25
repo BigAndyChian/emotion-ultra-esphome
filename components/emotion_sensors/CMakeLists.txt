@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "emotion_sensors.cpp" "emotion_radar_web.cpp" "emotion_fall_core.cpp" "emotion_fall_detect.cpp"
+    SRCS "emotion_sensors.cpp" "emotion_radar_web.cpp" "emotion_fall_core.cpp" "emotion_fall_detect.cpp" "emotion_fall_web.cpp"
     INCLUDE_DIRS "."
     REQUIRES
         esphome_runtime

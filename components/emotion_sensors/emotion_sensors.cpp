@@ -14,6 +14,7 @@
 
 #include "emotion_event_bus.h"
 #include "emotion_fall_detect.h"
+#include "emotion_fall_web.h"
 #include "emotion_nvs.h"
 #include "emotion_opt3004.h"
 #include "emotion_radar.h"
@@ -724,4 +725,7 @@ extern "C" void emotion_sensors_register(void)
     ESP_LOGE(kTag, "Failed to create emotion_sensors worker task");
   }
   emotion_radar_web_init();
+#if EMOTION_RADAR_ENABLE_SPI_POINT_CLOUD
+  emotion_fall_web_init();
+#endif
 }
