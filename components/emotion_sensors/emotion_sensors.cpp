@@ -13,6 +13,7 @@
 #include <sdkconfig.h>
 
 #include "emotion_event_bus.h"
+#include "emotion_fall_detect.h"
 #include "emotion_nvs.h"
 #include "emotion_opt3004.h"
 #include "emotion_radar.h"
@@ -22,6 +23,9 @@
 #include "entity_helpers.h"
 #include "esphome/components/binary_sensor/binary_sensor.h"
 #include "esphome/components/button/button.h"
+#if EMOTION_RADAR_ENABLE_SPI_POINT_CLOUD
+#include "esphome/components/event/event.h"
+#endif
 #include "esphome/components/number/number.h"
 #include "esphome/components/select/select.h"
 #include "esphome/components/sensor/sensor.h"
@@ -58,6 +62,18 @@ struct RadarEntities {
   button::Button *reset_presence_btn = nullptr;
   button::Button *query_version_btn = nullptr;
 };
+
+#if EMOTION_RADAR_ENABLE_SPI_POINT_CLOUD
+struct RadarFallEntities {
+  binary_sensor::BinarySensor *detected = nullptr;
+  text_sensor::TextSensor *state = nullptr;
+  event::Event *event = nullptr;
+  button::Button *clear_alarm = nullptr;
+  sensor::Sensor *point_count = nullptr;
+  sensor::Sensor *point_fps = nullptr;
+};
+static RadarFallEntities s_fall;
+#endif
 
 static RadarEntities s_radar;
 static char s_zone_names[kMaxRadarZones][20];
@@ -161,6 +177,56 @@ class RadarQueryVersionButton final : public button::Button {
   }
 };
 
+#if EMOTION_RADAR_ENABLE_SPI_POINT_CLOUD
+class RadarClearFallAlarmButton final : public button::Button {
+ public:
+  void press_action() override {
+    emotion_fall_detect_clear_alarm();
+    ESP_LOGI(kTag, "Radar fall alarm clear requested");
+  }
+};
+
+const char *fall_state_to_text(emotion_fall_state_t state)
+{
+  switch (state) {
+    case EMOTION_FALL_STATE_MONITORING:
+      return "Monitoring";
+    case EMOTION_FALL_STATE_CANDIDATE:
+      return "Fall Candidate";
+    case EMOTION_FALL_STATE_CONFIRMED:
+      return "Fall Confirmed";
+    case EMOTION_FALL_STATE_NO_PERSON:
+    default:
+      return "No Person";
+  }
+}
+
+/* Runs in the low-priority radar_fall task; hop to the ESPHome main loop
+   before touching entities. */
+void publish_fall_status(const emotion_fall_status_t *status, void *)
+{
+  auto *copy = new emotion_fall_status_t(*status);
+  App.scheduler.set_timeout(nullptr, "fall_pub", 0, [copy]() {
+    if (s_fall.detected != nullptr) {
+      s_fall.detected->publish_state(copy->alarm);
+    }
+    if (s_fall.state != nullptr) {
+      s_fall.state->publish_state(fall_state_to_text(copy->state));
+    }
+    if (s_fall.point_count != nullptr) {
+      s_fall.point_count->publish_state(static_cast<float>(copy->point_count));
+    }
+    if (s_fall.point_fps != nullptr) {
+      s_fall.point_fps->publish_state(copy->frame_rate);
+    }
+    if (copy->fall_event && s_fall.event != nullptr) {
+      s_fall.event->trigger("fall");
+    }
+    delete copy;
+  });
+}
+#endif
+
 sensor::Sensor *register_numeric_sensor(const char *name, const char *object_id,
                                         const char *unit, const char *device_class,
                                         const char *icon, int8_t accuracy_decimals,
@@ -200,6 +266,54 @@ binary_sensor::BinarySensor *register_occupancy_sensor(const char *name, const c
   EntityHelper::setup_callbacks(b);
   return b;
 }
+
+#if EMOTION_RADAR_ENABLE_SPI_POINT_CLOUD
+void register_fall_entities()
+{
+  s_fall.detected = new binary_sensor::BinarySensor();
+  App.register_binary_sensor(s_fall.detected);
+  EntityHelper::configure(s_fall.detected, "Radar Fall Detected", "radar_fall_detected");
+  EntityHelper::set_disabled_by_default(s_fall.detected, false);
+  EntityHelper::set_device_class(s_fall.detected, "safety");
+  EntityHelper::set_icon(s_fall.detected, "mdi:alert");
+  EntityHelper::set_entity_category(s_fall.detected, ENTITY_CATEGORY_NONE);
+  EntityHelper::setup_callbacks(s_fall.detected);
+  s_fall.detected->publish_state(false);
+
+  s_fall.state = new text_sensor::TextSensor();
+  App.register_text_sensor(s_fall.state);
+  EntityHelper::configure(s_fall.state, "Radar Fall State", "radar_fall_state");
+  EntityHelper::set_disabled_by_default(s_fall.state, false);
+  EntityHelper::set_icon(s_fall.state, "mdi:radar");
+  EntityHelper::set_entity_category(s_fall.state, ENTITY_CATEGORY_DIAGNOSTIC);
+  EntityHelper::setup_callbacks(s_fall.state);
+  s_fall.state->publish_state("No Person");
+
+  s_fall.event = new event::Event();
+  App.register_event(s_fall.event);
+  EntityHelper::configure(s_fall.event, "Radar Fall Event", "radar_fall_event");
+  EntityHelper::set_disabled_by_default(s_fall.event, false);
+  EntityHelper::set_icon(s_fall.event, "mdi:bell-alert");
+  EntityHelper::set_entity_category(s_fall.event, ENTITY_CATEGORY_NONE);
+  s_fall.event->set_event_types({"fall"});
+  EntityHelper::setup_callbacks(s_fall.event);
+
+  s_fall.clear_alarm = new RadarClearFallAlarmButton();
+  App.register_button(s_fall.clear_alarm);
+  EntityHelper::configure(s_fall.clear_alarm, "Radar Clear Fall Alarm", "radar_clear_fall_alarm");
+  EntityHelper::set_disabled_by_default(s_fall.clear_alarm, false);
+  EntityHelper::set_icon(s_fall.clear_alarm, "mdi:bell-off");
+  EntityHelper::set_entity_category(s_fall.clear_alarm, ENTITY_CATEGORY_CONFIG);
+  EntityHelper::setup_callbacks(s_fall.clear_alarm);
+
+  s_fall.point_count = register_numeric_sensor(
+      "Radar Point Count", "radar_point_count", "", "", "mdi:chart-scatter-plot", 0,
+      ENTITY_CATEGORY_DIAGNOSTIC);
+  s_fall.point_fps = register_numeric_sensor(
+      "Radar Point Cloud FPS", "radar_point_cloud_fps", "fps", "", "mdi:speedometer", 1,
+      ENTITY_CATEGORY_DIAGNOSTIC);
+}
+#endif
 
 void register_shtxx_entities()
 {
@@ -589,6 +703,15 @@ extern "C" void emotion_sensors_register(void)
   if (!s_opt3004_ready) {
     ESP_LOGW(kTag, "OPT3004 probe failed: %s", esp_err_to_name(opt_err));
   }
+
+#if EMOTION_RADAR_ENABLE_SPI_POINT_CLOUD
+  /* Register the point-cloud fall detector before the radar starts streaming. */
+  register_fall_entities();
+  const esp_err_t fall_err = emotion_fall_detect_start(publish_fall_status, nullptr);
+  if (fall_err != ESP_OK) {
+    ESP_LOGE(kTag, "emotion_fall_detect_start failed: %s", esp_err_to_name(fall_err));
+  }
+#endif
 
   const esp_err_t radar_err = emotion_radar_start();
   if (radar_err != ESP_OK) {

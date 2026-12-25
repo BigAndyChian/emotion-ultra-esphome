@@ -39,7 +39,7 @@ emotion_ultra_esphome/
 ├── main/                           # App entry, ESPHome bridge, URL/Manifest OTA, Serial Improv
 ├── components/                     # Board-specific components (eMotion Ultra)
 │   ├── board_pins/                 # Hardware GPIO definitions
-│   └── emotion_sensors/            # ESPHome sensor/config entity registration & /radar web UI
+│   └── emotion_sensors/            # ESPHome entity registration, /radar web UI & point-cloud fall detection
 └── linknlink-dev-components/       # Git submodule -> BigAndyChian/linknlink-dev-components
     ├── board_input/                # User/reset button driver (GPIO18, active HIGH)
     ├── board_ir/                   # Low-level IR LEDC/RMT & GPIO ISR driver
@@ -70,7 +70,7 @@ emotion_ultra_esphome/
   - Exposes a **Reset ESPHome Encryption Key** button ([main/app_bridge.cpp](./main/app_bridge.cpp)) to clear the provisioned Noise PSK without wiping Wi-Fi credentials.
 - **60 GHz mmWave Radar (`linknlink-dev-components/emotion_radar/`)**:
   - **UART2 (`GPIO6` TX / `GPIO7` RX, `115200 bps`, power switch on `GPIO5`)**: Handles presence (`0x0A0A`), tracked targets (`0x0A04`), 4-zone grid occupancy, NVS config sync, and automatic boot-time XMODEM-CRC16 upgrades using embedded [firmware/radar.bin](./linknlink-dev-components/emotion_radar/firmware/radar.bin) (see [firmware/README.md](./linknlink-dev-components/emotion_radar/firmware/README.md)).
-  - **Optional SPI2 Point-Cloud Receiver (`GPIO10`–`GPIO14`)**: Disabled by default (`CONFIG_EMOTION_RADAR_SPI_POINT_CLOUD=n` / `EMOTION_RADAR_ENABLE_SPI_POINT_CLOUD=0`). When enabled, UART2 stays active for control/OTA and enables `0x0A08` streaming over SPI2 Slave; developers can consume raw 3D point-cloud frames silently by registering a callback via `emotion_radar_register_point_cloud_callback()` in [emotion_radar.h](./linknlink-dev-components/emotion_radar/emotion_radar.h).
+  - **SPI2 Point-Cloud Receiver (`GPIO10`–`GPIO14`) & Fall Detection**: Enabled by default (`CONFIG_EMOTION_RADAR_SPI_POINT_CLOUD=y` in [sdkconfig.defaults](./sdkconfig.defaults)). UART2 stays active for presence/targets/zones/config/OTA while the firmware enables `0x0A08` streaming over SPI2 Slave. Point-cloud frames feed a self-contained rule-based **fall detector** ([emotion_fall_core.cpp](./components/emotion_sensors/emotion_fall_core.cpp), [emotion_fall_detect.cpp](./components/emotion_sensors/emotion_fall_detect.cpp)): the radar callback only copies each frame into a preallocated 3-slot mailbox, and a low-priority `radar_fall` task (priority 1, 4 KB stack) performs clustering, multi-target tracking, the fall state machine, and publishes results through ESPHome entities. See [§5](#spi-point-cloud--fall-detection) for details; set `CONFIG_EMOTION_RADAR_SPI_POINT_CLOUD=n` to disable both the receiver and the fall detector (the firmware still builds, without the fall entities).
 - **Home Assistant MQTT Bridge & Web Config (`linknlink-dev-components/ha_mqtt/`)**:
   - Automatically publishes ESPHome entities to Home Assistant via MQTT Discovery and exposes a configuration page at `/mqtt` (broker, credentials, and optional TLS CA certificate).
 - **Infrared, Improv BLE & Bluetooth Proxy (`linknlink-dev-components/ir_app/`, `main/main.cpp`)**:
@@ -164,12 +164,29 @@ idf.py -p /dev/tty.usbmodem* flash monitor
 
 ## 5. Building, Configuration & Flashing
 
-### Optional SPI Point-Cloud Configuration
+### SPI Point-Cloud & Fall Detection
 
-To enable SPI `0x0A08` point-cloud reception from the 60 GHz radar (`CONFIG_EMOTION_RADAR_SPI_POINT_CLOUD`):
+SPI `0x0A08` point-cloud reception from the 60 GHz radar (`CONFIG_EMOTION_RADAR_SPI_POINT_CLOUD`) is **enabled by default** in [sdkconfig.defaults](./sdkconfig.defaults) and drives the point-cloud fall detector:
 
-- Run `idf.py menuconfig` → **`eMotion radar`** → **`Enable SPI point-cloud receiver (0x0A08)`**, **or**
-- Set `CONFIG_EMOTION_RADAR_SPI_POINT_CLOUD=y` in [sdkconfig.defaults](./sdkconfig.defaults) (or define `EMOTION_RADAR_ENABLE_SPI_POINT_CLOUD=1` before including [emotion_radar.h](./linknlink-dev-components/emotion_radar/emotion_radar.h)).
+- Toggle via `idf.py menuconfig` → **`eMotion radar`** → **`Enable SPI point-cloud receiver (0x0A08)`**, or edit `CONFIG_EMOTION_RADAR_SPI_POINT_CLOUD` in [sdkconfig.defaults](./sdkconfig.defaults). When set to `n`, `EMOTION_RADAR_ENABLE_SPI_POINT_CLOUD` is `0`: the SPI receiver is not started, the fall detector code compiles to stubs, and the fall entities below are not registered (existing radar entities and UART2 behavior are unchanged).
+- **Resources**: the SPI receiver uses about 30 KB internal DMA-capable RAM (`3 × 10 KB` chunks) plus a 2 KB parser buffer and ~32 KB PSRAM stream buffer/parse queue; the fall detector adds ~8 KB in PSRAM for the 3 frame slots (`3 × 128` points) and ~4 KB for the detector state (falls back to internal heap if PSRAM allocation fails). The `radar_fall` task sleeps on a task notification and wakes per frame (or every 100 ms while idle). Enabling `0x0A08` streaming also slightly increases radar power consumption; UART2 control/OTA, presence/target/zone entities, pins and OTA are unaffected.
+- **Algorithm** (single-file portable core, [emotion_fall_core.h](./components/emotion_sensors/emotion_fall_core.h) / [emotion_fall_core.cpp](./components/emotion_sensors/emotion_fall_core.cpp)):
+  1. Valid points (finite, within ±10 m horizontally and ±6 m vertically) are grouped by `cluster_id`; clusters with fewer than 3 points are dropped and the rest are sorted by point count. Up to 3 tracks are associated by nearest horizontal centroid (gate 1.2 m), so one person falling can be detected while another person remains upright.
+  2. Each track keeps ~4 s of samples (100 ms interval) with centroid (x/y/z) and vertical span. A **fall candidate** starts when a recent upright reference exists (within 2.5 s, `z_span ≥ 0.65 m`), the centroid dropped by at least `0.45 m`, and the cluster is flat (`z_span ≤ 0.55 m` and `≤ 80 %` of the reference span).
+  3. The candidate is **confirmed** after staying lying for at least `1.5 s` with the centroid settled (3D centroid displacement ≤ `0.20 m` over the last `0.8 s` of history). Confirmation latches the alarm and triggers the `Radar Fall Event` (`fall`) once.
+  4. The latched alarm auto-clears after the subject is upright again (`z_span ≥ 0.65 m` and centroid risen ≥ `0.35 m` above the fallen centroid) continuously for `3.0 s`, or immediately via the `Radar Clear Fall Alarm` button. After a manual clear the subject must be seen upright before a new fall can be raised. If the confirmed subject disappears from the point cloud for more than `3.0 s`, the alarm stays latched and requires a manual clear.
+- **Tunables & limits**: all thresholds live in `emotion_fall::Config` in [emotion_fall_core.h](./components/emotion_sensors/emotion_fall_core.h) (no runtime tuning entities yet). The detector is rule-based and intended for a single dominant person per cluster; beds/sofas or crouching near the floor may need threshold tuning, and `dop_idx` is not used as a physical velocity. Validate on-device before relying on it for safety alerts.
+
+Fall-detection entities (all prefixed `radar_`, registered only when `CONFIG_EMOTION_RADAR_SPI_POINT_CLOUD=y`):
+
+| Entity | Type | Object ID | Notes |
+| --- | --- | --- | --- |
+| Radar Fall Detected | `binary_sensor` | `radar_fall_detected` | `device_class: safety`; latched alarm state |
+| Radar Fall State | `text_sensor` (diagnostic) | `radar_fall_state` | `No Person` / `Monitoring` / `Fall Candidate` / `Fall Confirmed` |
+| Radar Fall Event | `event` | `radar_fall_event` | Event type `fall`, triggered once when a fall is confirmed |
+| Radar Clear Fall Alarm | `button` (config) | `radar_clear_fall_alarm` | Manually clears a latched alarm |
+| Radar Point Count | `sensor` (diagnostic) | `radar_point_count` | Points in the latest `0x0A08` frame |
+| Radar Point Cloud FPS | `sensor` (diagnostic) | `radar_point_cloud_fps` | Measured point-cloud frame rate (0 when no frames for >2 s) |
 
 ### Build Artifacts & Partition Offsets
 
@@ -218,6 +235,7 @@ Once the device is connected to Wi-Fi, you can configure the 60 GHz radar and Ho
   - `Radar Absence Delay` (`0`–`3600 s`)
   - Buttons: `Radar Reset Presence`, `Radar Query Version`
   - Read-only telemetry: `Radar Presence`, `Radar Target Count`, `Radar Zone 1..4`, `Radar Zone 1..4 Targets`, `Radar Target 1..4 X/Y/Z`, and `Radar Firmware` (`3.18.3` embedded in [linknlink-dev-components/emotion_radar/firmware/radar.bin](./linknlink-dev-components/emotion_radar/firmware/radar.bin)).
+  - Point-cloud fall detection (enabled by default, see [§5](#spi-point-cloud--fall-detection)): `Radar Fall Detected`, `Radar Fall State`, `Radar Fall Event`, `Radar Clear Fall Alarm`, plus diagnostic `Radar Point Count` and `Radar Point Cloud FPS`. These entities do not reuse or alter any existing entity IDs, and the original UART2 radar entities/OTA continue to work unchanged.
 
 ### 6.2 Home Assistant MQTT Bridge Configuration
 
