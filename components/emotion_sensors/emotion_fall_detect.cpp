@@ -26,7 +26,6 @@ constexpr uint32_t kIdleTickMs = 100;
 constexpr uint32_t kTaskStackSize = 4096;
 constexpr UBaseType_t kTaskPriority = 1;
 constexpr uint64_t kDiagPeriodMs = 1000;
-constexpr uint64_t kStatsLogPeriodMs = 5000;
 constexpr uint64_t kFpsWindowMs = 1000;
 constexpr uint64_t kFrameStaleMs = 2000;
 
@@ -100,7 +99,6 @@ uint32_t s_pub_points = 0;
 float s_pub_fps = 0.0F;
 uint32_t s_pub_dropped = 0;
 uint64_t s_last_diag_ms = 0;
-uint64_t s_last_stats_log_ms = 0;
 
 uint64_t s_fps_window_start_ms = 0;
 uint32_t s_fps_window_frames = 0;
@@ -260,15 +258,6 @@ void publish_status(const emotion_fall::Result &result, bool have_frame, uint32_
   status.frame_rate = s_current_fps;
   status.active_tracks = result.active_tracks;
   status.frames_dropped = read_frames_dropped();
-
-  if (now >= s_last_stats_log_ms + kStatsLogPeriodMs) {
-    s_last_stats_log_ms = now;
-    ESP_LOGI(kTag,
-             "diag: state=%d alarm=%d points=%" PRIu32 " fps=%.1f tracks=%" PRIu32
-             " dropped=%" PRIu32,
-             static_cast<int>(status.state), status.alarm ? 1 : 0, status.point_count,
-             status.frame_rate, status.active_tracks, status.frames_dropped);
-  }
 
   const bool state_changed = !s_has_published ||
                              status.alarm != s_pub_alarm ||

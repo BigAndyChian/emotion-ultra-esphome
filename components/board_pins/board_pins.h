@@ -41,8 +41,10 @@
 #define BOARD_PIN_RADAR_PWR         GPIO_NUM_5
 #define BOARD_PIN_RADAR_UART_TX     GPIO_NUM_6
 #define BOARD_PIN_RADAR_UART_RX     GPIO_NUM_7
-#define BOARD_PIN_RADAR_SPI_P29     GPIO_NUM_10
+// Verified on hardware: radar CS is wired to the ESP32-S3 native FSPICS0 pin
+// (GPIO10), while the radar P29 status/handshake line goes to GPIO14.
+#define BOARD_PIN_RADAR_SPI_P29     GPIO_NUM_14
 #define BOARD_PIN_RADAR_SPI_MOSI    GPIO_NUM_11
 #define BOARD_PIN_RADAR_SPI_CLK     GPIO_NUM_12
 #define BOARD_PIN_RADAR_SPI_MISO    GPIO_NUM_13
-#define BOARD_PIN_RADAR_SPI_CS      GPIO_NUM_14
+#define BOARD_PIN_RADAR_SPI_CS      GPIO_NUM_10
