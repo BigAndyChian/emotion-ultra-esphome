@@ -188,6 +188,22 @@ Fall-detection entities (all prefixed `radar_`, registered only when `CONFIG_EMO
 | Radar Point Count | `sensor` (diagnostic) | `radar_point_count` | Points in the latest `0x0A08` frame |
 | Radar Point Cloud FPS | `sensor` (diagnostic) | `radar_point_cloud_fps` | Measured point-cloud frame rate (0 when no frames for >2 s) |
 
+### Host Tests
+
+The portable fall-detector core has no ESP dependencies and can be tested on a host (no ESP-IDF required). GitHub Actions runs the same checks in [.github/workflows/host-tests.yml](./.github/workflows/host-tests.yml) on every push/PR to `main`:
+
+```bash
+g++ -std=c++17 -O1 -g -Wall -Wextra -Werror \
+    -fsanitize=address,undefined -fno-omit-frame-pointer \
+    -I components/emotion_sensors \
+    tools/host_tests/emotion_fall_core_test.cpp \
+    components/emotion_sensors/emotion_fall_core.cpp \
+    -o /tmp/emotion_fall_core_test && /tmp/emotion_fall_core_test
+```
+
+- [tools/host_tests/emotion_fall_core_test.cpp](./tools/host_tests/emotion_fall_core_test.cpp) covers clustering, upright→fall→recovery, sitting/brief-lying/moving false-positive cases, multi-person tracking, manual clear/re-arm, stale-track expiry, gaps and a randomized fuzz loop.
+- [tools/host_tests/esp_stubs](./tools/host_tests/esp_stubs) holds minimal ESP-IDF/FreeRTOS headers used only to compile-check `emotion_fall_detect.cpp` with `EMOTION_RADAR_ENABLE_SPI_POINT_CLOUD=1` and `=0`.
+
 ### Build Artifacts & Partition Offsets
 
 - **Flash parameters**: `--flash-mode dio --flash-freq 80m --flash-size 16MB` (application QIO per `sdkconfig.defaults`)

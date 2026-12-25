@@ -35,3 +35,15 @@ jobs:
           . "$RUNNER_TEMP/esp-idf/export.sh"
           idf.py set-target esp32s3
           idf.py build
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: emotion-ultra-esphome-firmware
+          path: |
+            build/emotion_ultra_esphome.bin
+            build/bootloader/bootloader.bin
+            build/partition_table/partition-table.bin
+            build/ota_data_initial.bin
+          if-no-files-found: error
+          retention-days: 14

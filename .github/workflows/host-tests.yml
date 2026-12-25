@@ -1,0 +1,42 @@
+name: Host Tests
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build and run fall detector unit tests (ASan + UBSan)
+        run: |
+          g++ -std=c++17 -O1 -g -Wall -Wextra -Werror \
+              -fsanitize=address,undefined -fno-omit-frame-pointer \
+              -I components/emotion_sensors \
+              tools/host_tests/emotion_fall_core_test.cpp \
+              components/emotion_sensors/emotion_fall_core.cpp \
+              -o "$RUNNER_TEMP/emotion_fall_core_test"
+          "$RUNNER_TEMP/emotion_fall_core_test"
+
+      - name: Compile-check ESP fall integration layer
+        run: |
+          for flag in 1 0; do
+            echo "::group::EMOTION_RADAR_ENABLE_SPI_POINT_CLOUD=$flag"
+            g++ -std=c++17 -O1 -Wall -Wextra -Werror \
+                -I tools/host_tests/esp_stubs \
+                -I components/emotion_sensors \
+                -I linknlink-dev-components/emotion_radar \
+                -I linknlink-dev-components/emotion_nvs \
+                -DEMOTION_RADAR_ENABLE_SPI_POINT_CLOUD=$flag \
+                -c components/emotion_sensors/emotion_fall_detect.cpp \
+                -o "$RUNNER_TEMP/emotion_fall_detect_$flag.o"
+            echo "::endgroup::"
+          done
