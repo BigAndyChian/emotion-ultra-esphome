@@ -1,12 +1,13 @@
 // Host-side unit tests for emotion_fall_core (no ESP dependencies).
 //
 // Build & run locally:
-//   g++ -std=c++17 -O1 -g -Wall -Wextra -Werror \
-//       -fsanitize=address,undefined -fno-omit-frame-pointer \
-//       -I components/emotion_sensors \
-//       tools/host_tests/emotion_fall_core_test.cpp \
-//       components/emotion_sensors/emotion_fall_core.cpp \
-//       -o /tmp/emotion_fall_core_test && /tmp/emotion_fall_core_test
+/*   g++ -std=c++17 -O1 -g -Wall -Wextra -Werror \
+ *       -fsanitize=address,undefined -fno-omit-frame-pointer \
+ *       -I components/emotion_sensors \
+ *       tools/host_tests/emotion_fall_core_test.cpp \
+ *       components/emotion_sensors/emotion_fall_core.cpp \
+ *       -o /tmp/emotion_fall_core_test && /tmp/emotion_fall_core_test
+ */
 #include "emotion_fall_core.h"
 
 #include <cmath>
