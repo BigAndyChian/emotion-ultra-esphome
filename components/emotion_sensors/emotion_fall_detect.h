@@ -91,6 +91,20 @@ esp_err_t emotion_fall_detect_start(emotion_fall_notify_cb_t notify, void *user_
 /** Request clearing the latched fall alarm (processed by the detector task). */
 void emotion_fall_detect_clear_alarm(void);
 
+/**
+ * Run a synthetic fall scenario through the real detector (no physical fall needed):
+ * standing -> drop -> lying still -> optional stand-up recovery.
+ *
+ * While active (~8 s with default thresholds) synthetic 0x0A08 frames replace the
+ * live radar frames, drive the normal state machine / events / notifications and
+ * update the /pointcloud snapshot so the PC tool can visualise the demo.  With
+ * auto_recover=true the alarm clears by itself once the synthetic subject stands up
+ * again for recover_hold_ms; with false it stays latched until clear_alarm().
+ * Returns ESP_ERR_INVALID_STATE before the detector has started and
+ * ESP_ERR_NOT_SUPPORTED when the point-cloud build is disabled.
+ */
+esp_err_t emotion_fall_detect_simulate_fall(bool auto_recover);
+
 /** Copy the latest published status; returns false before the detector is started. */
 bool emotion_fall_detect_get_status(emotion_fall_status_t *status);
 

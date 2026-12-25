@@ -62,6 +62,16 @@ portMUX_TYPE s_flag_lock = portMUX_INITIALIZER_UNLOCKED;
 bool s_clear_requested = false;
 uint32_t s_frames_dropped = 0;
 
+// Synthetic fall scenario (POST /fall/simulate). The web task only sets the
+// request; the detector task replaces live frames with synthetic ones until the
+// scenario finishes.
+constexpr size_t kSimPointCount = 24;
+constexpr uint32_t kSimFrameMs = 50;
+
+portMUX_TYPE s_sim_lock = portMUX_INITIALIZER_UNLOCKED;
+bool s_sim_requested = false;
+bool s_sim_auto_recover = true;
+
 // Latest processed point-cloud frame snapshot for the /pointcloud endpoint.
 portMUX_TYPE s_frame_lock = portMUX_INITIALIZER_UNLOCKED;
 emotion_fall_point_t *s_latest_points = nullptr;
@@ -103,6 +113,96 @@ bool take_clear_request()
   s_clear_requested = false;
   portEXIT_CRITICAL(&s_flag_lock);
   return requested;
+}
+
+bool take_sim_request(bool *auto_recover)
+{
+  portENTER_CRITICAL(&s_sim_lock);
+  const bool requested = s_sim_requested;
+  if (requested) {
+    *auto_recover = s_sim_auto_recover;
+    s_sim_requested = false;
+  }
+  portEXIT_CRITICAL(&s_sim_lock);
+  return requested;
+}
+
+struct SimPlan {
+  uint32_t stand_ms;
+  uint32_t drop_ms;
+  uint32_t lie_ms;
+  uint32_t rise_ms;
+  uint32_t recover_ms;
+  uint32_t total_ms;
+};
+
+SimPlan make_sim_plan(const emotion_fall::Config &cfg, bool auto_recover)
+{
+  SimPlan p = {};
+  p.stand_ms = 1200;
+  p.drop_ms = 350;
+  p.lie_ms = (cfg.confirm_hold_ms > cfg.settle_window_ms ? cfg.confirm_hold_ms : cfg.settle_window_ms) + 700;
+  if (p.lie_ms < 1800) {
+    p.lie_ms = 1800;
+  }
+  p.rise_ms = auto_recover ? 350 : 0;
+  p.recover_ms = auto_recover ? cfg.recover_hold_ms + 600 : 0;
+  p.total_ms = p.stand_ms + p.drop_ms + p.lie_ms + p.rise_ms + p.recover_ms;
+  return p;
+}
+
+float smoothstep(float v)
+{
+  if (v <= 0.0F) {
+    return 0.0F;
+  }
+  if (v >= 1.0F) {
+    return 1.0F;
+  }
+  return v * v * (3.0F - 2.0F * v);
+}
+
+// Build one synthetic point-cloud frame: mix=0 is an upright person (column at
+// y=2.0 m, z 0.08..1.80 m), mix=1 is a person lying still on the floor along y
+// (y 1.55..2.65 m, z 0.06..0.24 m).  A single cluster keeps track association
+// trivial while satisfying the default upright / lying / drop thresholds.
+size_t build_sim_frame(const SimPlan &plan, uint32_t elapsed, emotion_fall::Point *out, size_t max_points)
+{
+  size_t count = kSimPointCount < max_points ? kSimPointCount : max_points;
+  if (count == 0) {
+    return 0;
+  }
+  float mix = 0.0F;
+  uint32_t t = elapsed;
+  if (t < plan.stand_ms) {
+    mix = 0.0F;
+  } else if (t < plan.stand_ms + plan.drop_ms) {
+    mix = smoothstep(static_cast<float>(t - plan.stand_ms) / static_cast<float>(plan.drop_ms));
+  } else if (t < plan.stand_ms + plan.drop_ms + plan.lie_ms) {
+    mix = 1.0F;
+  } else if (plan.rise_ms > 0 && t < plan.stand_ms + plan.drop_ms + plan.lie_ms + plan.rise_ms) {
+    float u = static_cast<float>(t - plan.stand_ms - plan.drop_ms - plan.lie_ms) /
+              static_cast<float>(plan.rise_ms);
+    mix = 1.0F - smoothstep(u);
+  } else {
+    mix = 0.0F;
+  }
+  const float fi_step = 1.0F / static_cast<float>(count > 1 ? count - 1 : 1);
+  for (size_t i = 0; i < count; ++i) {
+    const float fi = static_cast<float>(i) * fi_step;
+    const float sx = 0.04F * sinf(static_cast<float>(i) * 1.7F);
+    const float sy = 2.00F + 0.03F * cosf(static_cast<float>(i) * 1.1F);
+    const float sz = 0.08F + fi * 1.72F;
+    const float lx = 0.05F * sinf(static_cast<float>(i) * 1.3F);
+    const float ly = 1.55F + fi * 1.10F;
+    const float lz = 0.06F + 0.06F * static_cast<float>(i % 4);
+    out[i].x = sx + (lx - sx) * mix;
+    out[i].y = sy + (ly - sy) * mix;
+    out[i].z = sz + (lz - sz) * mix;
+    out[i].dop_idx = mix > 0.75F ? -1 : -3;
+    out[i].cluster_id = 1;
+  }
+  return count;
 }
 
 // Task-local diagnostics / publish bookkeeping (only touched by the detector task).
@@ -413,23 +513,74 @@ void publish_status(const emotion_fall::Result &result, bool have_frame, uint32_
 void fall_detect_task(void *)
 {
   int index = 0;
+  struct SimRun {
+    bool active;
+    uint64_t start_ms;
+    uint64_t next_frame_ms;
+    SimPlan plan;
+  };
+  SimRun sim = {};
+
   while (true) {
-    (void) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(kIdleTickMs));
+    const TickType_t wait_ticks = pdMS_TO_TICKS(sim.active ? 20 : kIdleTickMs);
+    (void) ulTaskNotifyTake(pdTRUE, wait_ticks);
     apply_pending_config();
     const uint64_t now = now_ms();
 
+    bool sim_auto_recover = true;
+    if (take_sim_request(&sim_auto_recover)) {
+      // Discard queued live frames so the scenario is deterministic.
+      while (s_frame_queue != nullptr && xQueueReceive(s_frame_queue, &index, 0) == pdTRUE) {
+        release_slot(index);
+      }
+      const emotion_fall::Config cfg = s_detector->cfg;
+      emotion_fall::init(*s_detector, &cfg);
+      sim.active = true;
+      sim.start_ms = now;
+      sim.next_frame_ms = now;
+      sim.plan = make_sim_plan(cfg, sim_auto_recover);
+      ESP_LOGW(kTag,
+               "fall simulation started (stand=%ums drop=%ums lie=%ums rise=%ums recover=%ums total=%ums auto_recover=%d)",
+               static_cast<unsigned>(sim.plan.stand_ms), static_cast<unsigned>(sim.plan.drop_ms),
+               static_cast<unsigned>(sim.plan.lie_ms), static_cast<unsigned>(sim.plan.rise_ms),
+               static_cast<unsigned>(sim.plan.recover_ms), static_cast<unsigned>(sim.plan.total_ms),
+               sim_auto_recover ? 1 : 0);
+    }
+
     bool processed = false;
-    while (s_frame_queue != nullptr && xQueueReceive(s_frame_queue, &index, 0) == pdTRUE) {
-      const FrameSlot &slot = s_slots[index];
-      const emotion_fall::Result result = emotion_fall::process_frame(
-          *s_detector, slot.points, slot.count, slot.timestamp_ms);
-      const uint32_t points = static_cast<uint32_t>(slot.count);
-      const uint64_t frame_time = slot.timestamp_ms;
-      store_latest_frame(slot.points, slot.count, slot.timestamp_ms, result);
-      release_slot(index);
-      processed = true;
-      log_transition(result);
-      publish_status(result, true, points, frame_time, now_ms(), false);
+    if (sim.active) {
+      // Live radar frames are skipped while the synthetic scenario runs.
+      while (s_frame_queue != nullptr && xQueueReceive(s_frame_queue, &index, 0) == pdTRUE) {
+        release_slot(index);
+      }
+      const uint32_t elapsed =
+          now >= sim.start_ms ? static_cast<uint32_t>(now - sim.start_ms) : 0U;
+      if (elapsed >= sim.plan.total_ms) {
+        sim.active = false;
+        ESP_LOGW(kTag, "fall simulation finished");
+      } else if (now >= sim.next_frame_ms) {
+        emotion_fall::Point points[kSimPointCount];
+        const size_t count = build_sim_frame(sim.plan, elapsed, points, kSimPointCount);
+        const emotion_fall::Result result = emotion_fall::process_frame(*s_detector, points, count, now);
+        store_latest_frame(points, count, now, result);
+        sim.next_frame_ms = now + kSimFrameMs;
+        processed = true;
+        log_transition(result);
+        publish_status(result, true, static_cast<uint32_t>(count), now, now, false);
+      }
+    } else {
+      while (s_frame_queue != nullptr && xQueueReceive(s_frame_queue, &index, 0) == pdTRUE) {
+        const FrameSlot &slot = s_slots[index];
+        const emotion_fall::Result result = emotion_fall::process_frame(
+            *s_detector, slot.points, slot.count, slot.timestamp_ms);
+        const uint32_t points = static_cast<uint32_t>(slot.count);
+        const uint64_t frame_time = slot.timestamp_ms;
+        store_latest_frame(slot.points, slot.count, slot.timestamp_ms, result);
+        release_slot(index);
+        processed = true;
+        log_transition(result);
+        publish_status(result, true, points, frame_time, now_ms(), false);
+      }
     }
     if (!processed) {
       const emotion_fall::Result result = emotion_fall::tick(*s_detector, now);
@@ -558,6 +709,19 @@ void emotion_fall_detect_clear_alarm(void)
   }
 }
 
+esp_err_t emotion_fall_detect_simulate_fall(bool auto_recover)
+{
+  if (s_task == nullptr) {
+    return ESP_ERR_INVALID_STATE;
+  }
+  portENTER_CRITICAL(&s_sim_lock);
+  s_sim_requested = true;
+  s_sim_auto_recover = auto_recover;
+  portEXIT_CRITICAL(&s_sim_lock);
+  xTaskNotifyGive(s_task);
+  return ESP_OK;
+}
+
 bool emotion_fall_detect_get_status(emotion_fall_status_t *status)
 {
   if (status == nullptr) {
@@ -663,6 +827,11 @@ esp_err_t emotion_fall_detect_start(emotion_fall_notify_cb_t, void *)
 
 void emotion_fall_detect_clear_alarm(void)
 {
+}
+
+esp_err_t emotion_fall_detect_simulate_fall(bool)
+{
+  return ESP_ERR_NOT_SUPPORTED;
 }
 
 bool emotion_fall_detect_get_status(emotion_fall_status_t *status)

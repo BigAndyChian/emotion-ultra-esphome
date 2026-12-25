@@ -211,7 +211,8 @@ class FallWebHandler final : public AsyncWebHandler {
     {
         char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
         const StringRef url = request->url_to(url_buf);
-        return url == "/pointcloud" || url == "/fall/config" || url == "/fall/clear";
+        return url == "/pointcloud" || url == "/fall/config" || url == "/fall/clear" ||
+               url == "/fall/simulate";
     }
 
     void handleRequest(AsyncWebServerRequest *request) override
@@ -296,6 +297,37 @@ class FallWebHandler final : public AsyncWebHandler {
             }
             emotion_fall_detect_clear_alarm();
             request->send(200, "application/json", "{\"ok\":true}");
+            return;
+        }
+
+        if (url == "/fall/simulate") {
+            if (request->method() != HTTP_POST) {
+                request->send(405, "text/plain", "Method Not Allowed");
+                return;
+            }
+            if (!emotion_fall_detect_is_supported()) {
+                request->send(503, "application/json",
+                              "{\"ok\":false,\"error\":\"fall detection disabled\"}");
+                return;
+            }
+            bool auto_recover = true;
+            if (request->hasArg("recover")) {
+                const std::string recover = request->arg("recover");
+                auto_recover = !(recover == "0" || recover == "false");
+            }
+            const esp_err_t err = emotion_fall_detect_simulate_fall(auto_recover);
+            if (err != ESP_OK) {
+                char err_json[128];
+                snprintf(err_json, sizeof(err_json),
+                         "{\"ok\":false,\"error\":\"%s\"}", esp_err_to_name(err));
+                request->send(err == ESP_ERR_INVALID_STATE ? 503 : 500,
+                              "application/json", err_json);
+                return;
+            }
+            request->send(200, "application/json",
+                          auto_recover
+                              ? "{\"ok\":true,\"simulate\":true,\"auto_recover\":true}"
+                              : "{\"ok\":true,\"simulate\":true,\"auto_recover\":false}");
             return;
         }
 
